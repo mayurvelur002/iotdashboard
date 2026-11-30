@@ -116,6 +116,20 @@ def get_listener() -> MQTTLuxListener:
     return listener
 
 
+def read_listener_state(listener, listening_pref: bool):
+    """Safely handles both new (4-tuple) and legacy cached (3-tuple) listener instances."""
+    if not hasattr(listener, "set_listening"):
+        get_listener.clear()
+        listener = get_listener()
+
+    listener.set_listening(listening_pref)
+    snap = listener.snapshot()
+    if len(snap) == 4:
+        return snap
+    latest_lux, last_update, connected = snap
+    return latest_lux, last_update, connected, listening_pref
+
+
 def is_below_threshold(lux: float, mode: str) -> tuple[bool, str]:
     """Checks whether lux is below the normal lower threshold for the selected mode."""
     if mode == "Lab / test bench":
@@ -237,9 +251,9 @@ def main():
         st.session_state.receiving_packets = True
 
     listener = get_listener()
-    if hasattr(listener, "set_listening"):
-        listener.set_listening(st.session_state.receiving_packets)
-    mqtt_lux, last_ts, mqtt_ok, is_listening = listener.snapshot()
+    mqtt_lux, last_ts, mqtt_ok, is_listening = read_listener_state(
+        listener, st.session_state.receiving_packets
+    )
 
     ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([2, 1, 1, 1])
     with ctrl_col1:
