@@ -33,37 +33,23 @@ class MQTTLuxListener:
         self.latest_lux = None
         self.last_update = None
         self.connected = False
-        self.listening = True
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
         self._thread = None
 
-    def _ensure_attrs(self):
-        if not hasattr(self, "lock"):
-            self.lock = threading.Lock()
-        if not hasattr(self, "listening"):
-            self.listening = True
-
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
-        self._ensure_attrs()
         with self.lock:
             self.connected = (reason_code == 0)
-            should_sub = self.listening
-        if reason_code == 0 and should_sub:
+        if reason_code == 0:
             client.subscribe(self.topic)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
-        self._ensure_attrs()
         with self.lock:
             self.connected = False
 
     def _on_message(self, client, userdata, msg):
-        self._ensure_attrs()
-        with self.lock:
-            if not self.listening:
-                return
         try:
             payload = json.loads(msg.payload.decode("utf-8"))
             if "lux" in payload:
@@ -74,22 +60,7 @@ class MQTTLuxListener:
         except Exception:
             pass
 
-    def set_listening(self, enabled: bool):
-        self._ensure_attrs()
-        with self.lock:
-            self.listening = enabled
-            is_conn = self.connected
-        if is_conn:
-            try:
-                if enabled:
-                    self.client.subscribe(self.topic)
-                else:
-                    self.client.unsubscribe(self.topic)
-            except Exception:
-                pass
-
     def start(self):
-        self._ensure_attrs()
         if self._thread and self._thread.is_alive():
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -104,9 +75,8 @@ class MQTTLuxListener:
                 self.connected = False
 
     def snapshot(self):
-        self._ensure_attrs()
         with self.lock:
-            return self.latest_lux, self.last_update, self.connected, self.listening
+            return self.latest_lux, self.last_update, self.connected
 
 
 @st.cache_resource
@@ -114,20 +84,6 @@ def get_listener() -> MQTTLuxListener:
     listener = MQTTLuxListener(MQTT_BROKER, MQTT_PORT, MQTT_TOPIC)
     listener.start()
     return listener
-
-
-def read_listener_state(listener, listening_pref: bool):
-    """Safely handles both new (4-tuple) and legacy cached (3-tuple) listener instances."""
-    if not hasattr(listener, "set_listening"):
-        get_listener.clear()
-        listener = get_listener()
-
-    listener.set_listening(listening_pref)
-    snap = listener.snapshot()
-    if len(snap) == 4:
-        return snap
-    latest_lux, last_update, connected = snap
-    return latest_lux, last_update, connected, listening_pref
 
 
 def is_below_threshold(lux: float, mode: str) -> tuple[bool, str]:
@@ -247,37 +203,19 @@ def main():
     st.title("✈️ Aerospace Cabin & Lab Illumination Monitor")
     st.caption("Aligned with EN 12464-1, CIBSE SLL Guide 1, and cabin illumination bands")
 
-    if "receiving_packets" not in st.session_state:
-        st.session_state.receiving_packets = True
-
     listener = get_listener()
-    mqtt_lux, last_ts, mqtt_ok, is_listening = read_listener_state(
-        listener, st.session_state.receiving_packets
-    )
+    mqtt_lux, last_ts, mqtt_ok = listener.snapshot()
 
-    ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([2, 1, 1, 1])
+    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 1, 1])
     with ctrl_col1:
         mode = st.selectbox("Operating Mode", MODES, index=0)
     with ctrl_col2:
         live_mqtt = st.toggle("Live MQTT (Wokwi ESP32)", value=True)
     with ctrl_col3:
         sound_enabled = st.toggle("Enable Alert Sound", value=True)
-    with ctrl_col4:
-        if st.session_state.receiving_packets:
-            if st.button("⏹ Stop Receiving", use_container_width=True):
-                st.session_state.receiving_packets = False
-                if hasattr(listener, "set_listening"):
-                    listener.set_listening(False)
-                st.rerun()
-        else:
-            if st.button("▶ Start Receiving", type="primary", use_container_width=True):
-                st.session_state.receiving_packets = True
-                if hasattr(listener, "set_listening"):
-                    listener.set_listening(True)
-                st.rerun()
 
     slider_label = (
-        "Fallback / Test Lux (used when paused or no recent MQTT packet arrives)"
+        "Fallback / Test Lux (used when no recent MQTT packet arrives)"
         if live_mqtt
         else "Manual Lux Input"
     )
@@ -285,7 +223,6 @@ def main():
 
     fresh_mqtt = (
         live_mqtt
-        and is_listening
         and (mqtt_lux is not None)
         and (last_ts is not None)
         and ((time.time() - last_ts) <= 10.0)
@@ -301,7 +238,7 @@ def main():
         if last_ts != st.session_state.last_recorded_ts:
             st.session_state.history.append(active_lux)
             st.session_state.last_recorded_ts = last_ts
-    elif not live_mqtt or not is_listening:
+    else:
         st.session_state.history.append(active_lux)
 
     state, reason = classify_state(active_lux, mode)
@@ -320,22 +257,14 @@ def main():
     if below_thresh:
         st.caption(f"🔊 Constant low-lux alert active: {below_msg}")
 
-    if not is_listening and live_mqtt:
-        st.info("⏸ Packet reception is **STOPPED**. Click **Start Receiving** above to resume live Wokwi MQTT packets.")
-
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Active Illuminance", f"{active_lux:.2f} lux")
     c2.metric("Active State", state)
     c3.metric("Operating Mode", mode)
-    if not is_listening:
-        link_status = "Paused (Stopped)"
-    elif fresh_mqtt:
-        link_status = "Connected (Live)"
-    elif mqtt_ok:
-        link_status = "Connected (Stale/Manual)"
-    else:
-        link_status = "Manual / Offline"
-    c4.metric("MQTT Broker Link", link_status)
+    c4.metric(
+        "MQTT Broker Link",
+        "Connected (Live)" if fresh_mqtt else ("Connected (Stale/Manual)" if mqtt_ok else "Manual / Offline"),
+    )
 
     st.divider()
 
@@ -364,8 +293,8 @@ def main():
     st.subheader("Recent Illuminance Trend")
     st.line_chart(list(st.session_state.history))
 
-    if live_mqtt and is_listening:
-        time.sleep(1.0)
+    if live_mqtt:
+        time.sleep(2.0)
         st.rerun()
 
 
