@@ -204,7 +204,10 @@ def main():
     st.caption("Aligned with EN 12464-1, CIBSE SLL Guide 1, and cabin illumination bands")
 
     listener = get_listener()
-    mqtt_lux, last_ts, mqtt_ok = listener.snapshot()
+    if hasattr(listener, "start"):
+        listener.start()
+    snap = listener.snapshot()
+    mqtt_lux, last_ts, mqtt_ok = snap[0], snap[1], snap[2]
 
     ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 1, 1])
     with ctrl_col1:
