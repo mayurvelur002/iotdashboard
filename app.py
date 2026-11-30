@@ -40,7 +40,14 @@ class MQTTLuxListener:
         self.client.on_message = self._on_message
         self._thread = None
 
+    def _ensure_attrs(self):
+        if not hasattr(self, "lock"):
+            self.lock = threading.Lock()
+        if not hasattr(self, "listening"):
+            self.listening = True
+
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        self._ensure_attrs()
         with self.lock:
             self.connected = (reason_code == 0)
             should_sub = self.listening
@@ -48,10 +55,12 @@ class MQTTLuxListener:
             client.subscribe(self.topic)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
+        self._ensure_attrs()
         with self.lock:
             self.connected = False
 
     def _on_message(self, client, userdata, msg):
+        self._ensure_attrs()
         with self.lock:
             if not self.listening:
                 return
@@ -66,6 +75,7 @@ class MQTTLuxListener:
             pass
 
     def set_listening(self, enabled: bool):
+        self._ensure_attrs()
         with self.lock:
             self.listening = enabled
             is_conn = self.connected
@@ -79,6 +89,7 @@ class MQTTLuxListener:
                 pass
 
     def start(self):
+        self._ensure_attrs()
         if self._thread and self._thread.is_alive():
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -93,6 +104,7 @@ class MQTTLuxListener:
                 self.connected = False
 
     def snapshot(self):
+        self._ensure_attrs()
         with self.lock:
             return self.latest_lux, self.last_update, self.connected, self.listening
 
@@ -225,7 +237,8 @@ def main():
         st.session_state.receiving_packets = True
 
     listener = get_listener()
-    listener.set_listening(st.session_state.receiving_packets)
+    if hasattr(listener, "set_listening"):
+        listener.set_listening(st.session_state.receiving_packets)
     mqtt_lux, last_ts, mqtt_ok, is_listening = listener.snapshot()
 
     ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([2, 1, 1, 1])
@@ -239,12 +252,14 @@ def main():
         if st.session_state.receiving_packets:
             if st.button("⏹ Stop Receiving", use_container_width=True):
                 st.session_state.receiving_packets = False
-                listener.set_listening(False)
+                if hasattr(listener, "set_listening"):
+                    listener.set_listening(False)
                 st.rerun()
         else:
             if st.button("▶ Start Receiving", type="primary", use_container_width=True):
                 st.session_state.receiving_packets = True
-                listener.set_listening(True)
+                if hasattr(listener, "set_listening"):
+                    listener.set_listening(True)
                 st.rerun()
 
     slider_label = (
