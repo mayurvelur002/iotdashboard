@@ -86,31 +86,87 @@ def get_listener() -> MQTTLuxListener:
     return listener
 
 
-def play_alert_sound(severity: str, pulse_id: int):
-    """Plays a short Web Audio alert tone in the browser when triggered."""
-    freq = 880.0 if severity == "EMERGENCY" else 587.33
-    duration = 0.28 if severity == "EMERGENCY" else 0.18
+def is_below_threshold(lux: float, mode: str) -> tuple[bool, str]:
+    """Checks whether lux is below the normal lower threshold for the selected mode."""
+    if mode == "Lab / test bench":
+        if lux < 300.0:
+            return True, f"Below 300 lux emergency floor ({lux:.1f} lux < 300 lux)"
+        if lux < 500.0:
+            return True, f"Below 500 lux normal lower threshold ({lux:.1f} lux < 500 lux)"
+        return False, ""
+
+    if mode == "Cabin: boarding / taxi":
+        if lux < 150.0:
+            return True, f"Below 150 lux emergency floor ({lux:.1f} lux < 150 lux)"
+        if lux < 300.0:
+            return True, f"Below 300 lux normal lower threshold ({lux:.1f} lux < 300 lux)"
+        return False, ""
+
+    # Night cruise targets 0-50 lux; high light (>50 lux) is the disturbance threshold
+    return False, ""
+
+
+def sync_constant_alert_tune(active: bool, urgent: bool):
+    """Starts or stops a repeating Web Audio alert tune while below threshold."""
+    active_js = "true" if active else "false"
+    freq = 880.0 if urgent else 659.25
+    interval_ms = 350 if urgent else 550
+    note_dur = 0.24 if urgent else 0.35
+
     components.html(
         f"""
         <script>
         (function() {{
-            const pulseId = {pulse_id};
-            if (window.__lastAlertPulse === pulseId) return;
-            window.__lastAlertPulse = pulseId;
-            try {{
-                const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                const ctx = new AudioCtx();
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = "sine";
-                osc.frequency.setValueAtTime({freq}, ctx.currentTime);
-                gain.gain.setValueAtTime(0.18, ctx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + {duration});
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.start();
-                osc.stop(ctx.currentTime + {duration});
-            }} catch (e) {{}}
+            const shouldPlay = {active_js};
+            const freq = {freq};
+            const intervalMs = {interval_ms};
+            const noteDur = {note_dur};
+
+            function stopTune() {{
+                if (window.__aeroAlertTimer) {{
+                    clearInterval(window.__aeroAlertTimer);
+                    window.__aeroAlertTimer = null;
+                }}
+                window.__aeroAlertSignature = null;
+            }}
+
+            function playTone() {{
+                try {{
+                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                    if (!window.__aeroAudioCtx) {{
+                        window.__aeroAudioCtx = new AudioCtx();
+                    }}
+                    const ctx = window.__aeroAudioCtx;
+                    if (ctx.state === "suspended") {{
+                        ctx.resume();
+                    }}
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = "sawtooth";
+                    osc.frequency.setValueAtTime(freq, ctx.currentTime);
+                    gain.gain.setValueAtTime(0.12, ctx.currentTime);
+                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + noteDur);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start();
+                    osc.stop(ctx.currentTime + noteDur);
+                }} catch (e) {{}}
+            }}
+
+            if (!shouldPlay) {{
+                stopTune();
+                return;
+            }}
+
+            const sig = freq + ":" + intervalMs;
+            if (window.__aeroAlertSignature === sig && window.__aeroAlertTimer) {{
+                return;
+            }}
+
+            stopTune();
+            window.__aeroAlertSignature = sig;
+            playTone();
+            window.__aeroAlertTimer = setInterval(playTone, intervalMs);
         }})();
         </script>
         """,
@@ -180,7 +236,6 @@ def main():
     if "last_recorded_ts" not in st.session_state:
         st.session_state.last_recorded_ts = None
 
-    # Record history on new MQTT packets or when in manual mode
     if fresh_mqtt:
         if last_ts != st.session_state.last_recorded_ts:
             st.session_state.history.append(active_lux)
@@ -188,18 +243,11 @@ def main():
     else:
         st.session_state.history.append(active_lux)
 
-    if "alert_pulse" not in st.session_state:
-        st.session_state.alert_pulse = 0
-    if "last_sound_ts" not in st.session_state:
-        st.session_state.last_sound_ts = 0.0
-
     state, reason = classify_state(active_lux, mode)
+    below_thresh, below_msg = is_below_threshold(active_lux, mode)
+    urgent_low = below_thresh and (state == "EMERGENCY")
 
-    now = time.time()
-    if sound_enabled and state in ("WARNING", "EMERGENCY") and (now - st.session_state.last_sound_ts >= 3.0):
-        st.session_state.last_sound_ts = now
-        st.session_state.alert_pulse += 1
-        play_alert_sound(state, st.session_state.alert_pulse)
+    sync_constant_alert_tune(active=(sound_enabled and below_thresh), urgent=urgent_low)
 
     if state == "NORMAL":
         st.success(f"🟢 **NORMAL** — {reason}")
@@ -207,6 +255,9 @@ def main():
         st.warning(f"🟡 **WARNING** — {reason}")
     else:
         st.error(f"🔴 **EMERGENCY** — {reason}")
+
+    if below_thresh:
+        st.caption(f"🔊 Constant low-lux alert active: {below_msg}")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Active Illuminance", f"{active_lux:.2f} lux")
@@ -244,7 +295,6 @@ def main():
     st.subheader("Recent Illuminance Trend")
     st.line_chart(list(st.session_state.history))
 
-    # Auto-refresh every 2 seconds when Live MQTT is active so new packets appear automatically
     if live_mqtt:
         time.sleep(2.0)
         st.rerun()
