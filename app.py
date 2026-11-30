@@ -86,56 +86,39 @@ def get_listener() -> MQTTLuxListener:
     return listener
 
 
-def is_below_threshold(lux: float, mode: str) -> tuple[bool, str]:
-    """Checks whether lux is below the normal lower threshold for the selected mode."""
-    if mode == "Lab / test bench":
-        if lux < 300.0:
-            return True, f"Below 300 lux emergency floor ({lux:.1f} lux < 300 lux)"
-        if lux < 500.0:
-            return True, f"Below 500 lux normal lower threshold ({lux:.1f} lux < 500 lux)"
-        return False, ""
-
-    if mode == "Cabin: boarding / taxi":
-        if lux < 150.0:
-            return True, f"Below 150 lux emergency floor ({lux:.1f} lux < 150 lux)"
-        if lux < 300.0:
-            return True, f"Below 300 lux normal lower threshold ({lux:.1f} lux < 300 lux)"
-        return False, ""
-
-    return False, ""
-
-
-def sync_constant_alert_tune(active: bool, urgent: bool):
-    """Starts or stops a repeating Web Audio alert tune while below threshold."""
+def sync_constant_alert_tune(active: bool, state: str, tick: int):
+    """Plays and refreshes a repeating alert tone in any mode while state is WARNING or EMERGENCY."""
     active_js = "true" if active else "false"
-    freq = 880.0 if urgent else 659.25
-    interval_ms = 350 if urgent else 550
-    note_dur = 0.24 if urgent else 0.35
+    freq = 880.0 if state == "EMERGENCY" else 659.25
+    interval_ms = 350 if state == "EMERGENCY" else 550
+    note_dur = 0.22 if state == "EMERGENCY" else 0.30
 
     components.html(
         f"""
+        <div data-tick="{tick}" style="display:none;"></div>
         <script>
         (function() {{
+            const parentWin = window.parent || window;
             const shouldPlay = {active_js};
             const freq = {freq};
             const intervalMs = {interval_ms};
             const noteDur = {note_dur};
 
             function stopTune() {{
-                if (window.__aeroAlertTimer) {{
-                    clearInterval(window.__aeroAlertTimer);
-                    window.__aeroAlertTimer = null;
+                if (parentWin.__aeroAlertTimer) {{
+                    clearInterval(parentWin.__aeroAlertTimer);
+                    parentWin.__aeroAlertTimer = null;
                 }}
-                window.__aeroAlertSignature = null;
+                parentWin.__aeroAlertActiveKey = null;
             }}
 
             function playTone() {{
                 try {{
-                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                    if (!window.__aeroAudioCtx) {{
-                        window.__aeroAudioCtx = new AudioCtx();
+                    const AudioCtx = parentWin.AudioContext || parentWin.webkitAudioContext || window.AudioContext || window.webkitAudioContext;
+                    if (!parentWin.__aeroAudioCtx) {{
+                        parentWin.__aeroAudioCtx = new AudioCtx();
                     }}
-                    const ctx = window.__aeroAudioCtx;
+                    const ctx = parentWin.__aeroAudioCtx;
                     if (ctx.state === "suspended") {{
                         ctx.resume();
                     }}
@@ -143,7 +126,7 @@ def sync_constant_alert_tune(active: bool, urgent: bool):
                     const gain = ctx.createGain();
                     osc.type = "sawtooth";
                     osc.frequency.setValueAtTime(freq, ctx.currentTime);
-                    gain.gain.setValueAtTime(0.12, ctx.currentTime);
+                    gain.gain.setValueAtTime(0.14, ctx.currentTime);
                     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + noteDur);
                     osc.connect(gain);
                     gain.connect(ctx.destination);
@@ -157,15 +140,16 @@ def sync_constant_alert_tune(active: bool, urgent: bool):
                 return;
             }}
 
-            const sig = freq + ":" + intervalMs;
-            if (window.__aeroAlertSignature === sig && window.__aeroAlertTimer) {{
+            const key = freq + ":" + intervalMs;
+            if (parentWin.__aeroAlertActiveKey === key && parentWin.__aeroAlertTimer) {{
+                playTone();
                 return;
             }}
 
             stopTune();
-            window.__aeroAlertSignature = sig;
+            parentWin.__aeroAlertActiveKey = key;
             playTone();
-            window.__aeroAlertTimer = setInterval(playTone, intervalMs);
+            parentWin.__aeroAlertTimer = setInterval(playTone, intervalMs);
         }})();
         </script>
         """,
@@ -192,6 +176,7 @@ def classify_state(lux: float, mode: str) -> tuple[str, str]:
             return "WARNING", detail
         return "EMERGENCY", "Outside boarding/taxi limits (< 150 lux or > 700 lux)"
 
+    # Mode 3: Cabin: night cruise
     if 0.0 <= lux <= 50.0:
         return "NORMAL", "Within 0–50 lux night-cruise comfort band"
     if 50.0 < lux <= 100.0:
@@ -203,6 +188,11 @@ def main():
     st.title("✈️ Aerospace Cabin & Lab Illumination Monitor")
     st.caption("Aligned with EN 12464-1, CIBSE SLL Guide 1, and cabin illumination bands")
 
+    if "use_simulation" not in st.session_state:
+        st.session_state.use_simulation = True
+    if "audio_tick" not in st.session_state:
+        st.session_state.audio_tick = 0
+
     listener = get_listener()
     if hasattr(listener, "start"):
         listener.start()
@@ -213,31 +203,46 @@ def main():
     with ctrl_col1:
         mode = st.selectbox("Operating Mode", MODES, index=0)
     with ctrl_col2:
-        live_mqtt = st.toggle("Live MQTT (Wokwi ESP32)", value=True)
+        if st.session_state.use_simulation:
+            if st.button("🎛 Switch to Manual", use_container_width=True):
+                st.session_state.use_simulation = False
+                st.rerun()
+        else:
+            if st.button("📡 Switch to Simulation", type="primary", use_container_width=True):
+                st.session_state.use_simulation = True
+                st.rerun()
     with ctrl_col3:
         sound_enabled = st.toggle("Enable Alert Sound", value=True)
 
-    slider_label = (
-        "Fallback / Test Lux (used when no recent MQTT packet arrives)"
-        if live_mqtt
-        else "Manual Lux Input"
-    )
-    manual_lux = st.slider(slider_label, min_value=0.0, max_value=2000.0, value=600.0, step=1.0)
-
-    fresh_mqtt = (
-        live_mqtt
-        and (mqtt_lux is not None)
-        and (last_ts is not None)
+    has_recent_sim = (
+        mqtt_lux is not None
+        and last_ts is not None
         and ((time.time() - last_ts) <= 10.0)
     )
-    active_lux = float(mqtt_lux) if fresh_mqtt else float(manual_lux)
+    sim_overriding_manual = st.session_state.use_simulation and has_recent_sim
+
+    slider_label = (
+        "Manual Lux Override (overridden while receiving live Simulation values)"
+        if st.session_state.use_simulation
+        else "Manual Lux Input"
+    )
+    manual_lux = st.slider(
+        slider_label,
+        min_value=0.0,
+        max_value=2000.0,
+        value=600.0,
+        step=1.0,
+        disabled=sim_overriding_manual,
+    )
+
+    active_lux = float(mqtt_lux) if sim_overriding_manual else float(manual_lux)
 
     if "history" not in st.session_state:
         st.session_state.history = deque(maxlen=120)
     if "last_recorded_ts" not in st.session_state:
         st.session_state.last_recorded_ts = None
 
-    if fresh_mqtt:
+    if sim_overriding_manual:
         if last_ts != st.session_state.last_recorded_ts:
             st.session_state.history.append(active_lux)
             st.session_state.last_recorded_ts = last_ts
@@ -245,10 +250,9 @@ def main():
         st.session_state.history.append(active_lux)
 
     state, reason = classify_state(active_lux, mode)
-    below_thresh, below_msg = is_below_threshold(active_lux, mode)
-    urgent_low = below_thresh and (state == "EMERGENCY")
-
-    sync_constant_alert_tune(active=(sound_enabled and below_thresh), urgent=urgent_low)
+    alert_active = sound_enabled and (state in ("WARNING", "EMERGENCY"))
+    st.session_state.audio_tick += 1
+    sync_constant_alert_tune(active=alert_active, state=state, tick=st.session_state.audio_tick)
 
     if state == "NORMAL":
         st.success(f"🟢 **NORMAL** — {reason}")
@@ -257,16 +261,16 @@ def main():
     else:
         st.error(f"🔴 **EMERGENCY** — {reason}")
 
-    if below_thresh:
-        st.caption(f"🔊 Constant low-lux alert active: {below_msg}")
+    if alert_active:
+        st.caption(f"🔊 Constant alert sound active in **{mode}** ({state})")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Active Illuminance", f"{active_lux:.2f} lux")
     c2.metric("Active State", state)
-    c3.metric("Operating Mode", mode)
+    c3.metric("Source Mode", "Simulation (MQTT)" if sim_overriding_manual else "Manual")
     c4.metric(
         "MQTT Broker Link",
-        "Connected (Live)" if fresh_mqtt else ("Connected (Stale/Manual)" if mqtt_ok else "Manual / Offline"),
+        "Connected (Live)" if has_recent_sim else ("Connected (Waiting)" if mqtt_ok else "Offline"),
     )
 
     st.divider()
@@ -296,7 +300,7 @@ def main():
     st.subheader("Recent Illuminance Trend")
     st.line_chart(list(st.session_state.history))
 
-    if live_mqtt:
+    if st.session_state.use_simulation:
         time.sleep(2.0)
         st.rerun()
 
